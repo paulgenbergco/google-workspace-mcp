@@ -1,6 +1,6 @@
 # Remote mode: use this server from claude.ai
 
-`python server.py --http` serves the same 110 tools over Streamable HTTP, behind OAuth, so it can be added to claude.ai as a **custom connector**. A connector added on claude.ai works in claude.ai chat, Cowork, and cloud Claude Code sessions. The stdio mode used by Claude Desktop and local Claude Code is unchanged.
+`python server.py --http` serves the same 119 tools over Streamable HTTP, behind OAuth, so it can be added to claude.ai as a **custom connector**. A connector added on claude.ai works in claude.ai chat, Cowork, and cloud Claude Code sessions. The stdio mode used by Claude Desktop and local Claude Code is unchanged.
 
 ## How it fits together
 

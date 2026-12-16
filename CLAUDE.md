@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A local stdio MCP server that exposes **110 tools** across Gmail, Calendar, Drive, Contacts, Docs, Sheets, and Slides for **multiple Google accounts at once**. It exists to work around Claude's built-in connectors being single-account: every tool takes an `account` argument naming a key in `config.json`, and each account has its own OAuth token file.
+A local stdio MCP server that exposes **119 tools** across Gmail, Calendar, Drive, Contacts, Docs, Sheets, Slides, and Forms for **multiple Google accounts at once**. It exists to work around Claude's built-in connectors being single-account: every tool takes an `account` argument naming a key in `config.json`, and each account has its own OAuth token file.
 
-Forked from `DiegoMaldonadoRosas/gmail-mcp` (`upstream` remote); Drive, Contacts, Docs, Sheets, Slides were added here.
+Forked from `DiegoMaldonadoRosas/gmail-mcp` (`upstream` remote); Drive, Contacts, Docs, Sheets, Slides, Forms were added here.
 
 ## Commands
 
@@ -49,9 +49,9 @@ Running `python server.py` directly just blocks on stdin waiting for MCP frames 
 Three layers, and a change to any tool almost always touches all three:
 
 0. **`gapi.py`** — shared `RETRIES` constant and `describe_http_error()`. Every `.execute()` in the wrappers passes `num_retries=RETRIES`, which is what makes googleapiclient back off on 429/5xx instead of failing the call.
-1. **`auth.py`** — `AuthManager` holds the single `SCOPES` list for all seven APIs and reads/writes one token JSON per account in `credentials/tokens/<account>.json`. Expired tokens refresh silently and are re-saved; a failed refresh returns `None` rather than raising, which surfaces as "not authenticated" in `list_accounts`.
-2. **`g*.py` service wrappers** — one class per Google API (`GmailService`, `CalendarService`, `DriveService`, `PeopleService`, `DocsService`, `SheetsService`, `SlidesService`). All share the same shape: `__init__(credentials, account_name)` calls `build(...)`, and every public method returns plain dicts/lists ready for JSON. No MCP types leak into this layer.
-3. **`server.py`** (~3000 lines) — the entire MCP surface. `list_tools()` returns 110 hand-written `types.Tool` schemas wrapped in `_annotate()`; `call_tool()` is one long `if/elif` chain on tool name that unpacks `args`, builds a service via the `_get_*(account)` helpers, and wraps the result with `_fmt()`. Both halves are alphabetically grouped by app with `# ---- tool_name ----` comment banners.
+1. **`auth.py`** — `AuthManager` holds the single `SCOPES` list for all eight APIs (Forms has no scope of its own: it rides on `drive`) and reads/writes one token JSON per account in `credentials/tokens/<account>.json`. Expired tokens refresh silently and are re-saved; a failed refresh returns `None` rather than raising, which surfaces as "not authenticated" in `list_accounts`.
+2. **`g*.py` service wrappers** — one class per Google API (`GmailService`, `CalendarService`, `DriveService`, `PeopleService`, `DocsService`, `SheetsService`, `SlidesService`, `FormsService`). All share the same shape: `__init__(credentials, account_name)` calls `build(...)`, and every public method returns plain dicts/lists ready for JSON. No MCP types leak into this layer.
+3. **`server.py`** (~3000 lines) — the entire MCP surface. `list_tools()` returns 119 hand-written `types.Tool` schemas wrapped in `_annotate()`; `call_tool()` is one long `if/elif` chain on tool name that unpacks `args`, builds a service via the `_get_*(account)` helpers, and wraps the result with `_fmt()`. Both halves are alphabetically grouped by app with `# ---- tool_name ----` comment banners.
 
 ### Adding or changing a tool
 
@@ -94,4 +94,5 @@ DCR redirect URIs are pinned to claude.ai's callback plus loopback (`DEFAULT_ALL
 - **Docs tools are tab-aware.** `docs_get` walks nested `childTabs` and flattens them; write/format/replace take an optional `tab_id` threaded into the API `location`/`tabsCriteria`. A Docs change that ignores tabs will silently hit the first tab only.
 - **Sending from an alias needs a verified send-as entry.** `from_alias` on `gmail_send` / `gmail_create_draft` / `gmail_reply` / `gmail_forward` sets the From header, but Gmail rejects any address that is not a verified send-as on that account. `gmail_list_send_as` reports which are usable. No extra scope is needed — `gmail.settings.basic` already covers it.
 - **`list_accounts` reports the configured email, not the token's.** The `email` field comes straight out of `config.json` and is not evidence of who the stored token signs in as. Editing an account's email without re-running `setup_auth.py` leaves it reading `ready` while every call still runs as the previous account. Pass `verify: true` to check each authenticated token against Google (`getProfile`, one call per account, concurrent) and flag any that disagrees — use it after changing an email or re-authenticating.
-- **The three `*_batch_update` tools are raw API passthroughs** (Docs/Sheets/Slides). Prefer adding a typed tool over telling callers to hand-write request JSON.
+- **The three `*_batch_update` tools are raw API passthroughs** (Docs/Sheets/Slides/Forms). Prefer adding a typed tool over telling callers to hand-write request JSON.
+- **Forms needs the Forms API enabled, not a new scope.** Every Forms method used accepts the existing `drive` scope, so tokens keep working; a `403 SERVICE_DISABLED` means the Google Forms API is off in the Cloud project behind `credentials/client_secret.json`. Questions go in as flat specs (`gforms._build_item`), not raw Item JSON. Forms created through the API can start unpublished, so `forms_create` publishes explicitly via `setPublishSettings` (which needs a google-api-python-client new enough to ship it in its discovery cache).

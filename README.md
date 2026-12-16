@@ -1,8 +1,8 @@
 # Google Workspace Multi-Account MCP Server
 
-A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that connects multiple Google Workspace accounts — **Gmail, Calendar, Drive, Contacts, Docs, Sheets, and Slides** — to Claude Desktop and Claude Code. 110 tools, full read+write, runs entirely on your machine.
+A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that connects multiple Google Workspace accounts — **Gmail, Calendar, Drive, Contacts, Docs, Sheets, Slides, and Forms** — to Claude Desktop and Claude Code. 119 tools, full read+write, runs entirely on your machine.
 
-> Forked from [DiegoMaldonadoRosas/gmail-mcp](https://github.com/DiegoMaldonadoRosas/gmail-mcp) with Drive, Contacts, Docs, Sheets, and Slides support added.
+> Forked from [DiegoMaldonadoRosas/gmail-mcp](https://github.com/DiegoMaldonadoRosas/gmail-mcp) with Drive, Contacts, Docs, Sheets, Slides, and Forms support added.
 
 ## Features
 
@@ -14,15 +14,16 @@ A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server t
 - **Google Docs** — tab-aware read/write, create, insert/replace/format text, **tables, inline images, bullet/numbered lists, page breaks**, raw batchUpdate
 - **Google Sheets** — read (CSV/JSON/raw, batch multi-range), create, write/append, **cell formatting, number formats, freeze, merge**, clear, add/delete/rename/duplicate sheets, raw batchUpdate
 - **Google Slides** — read text/metadata, create, add slides, **create text boxes & images, format text, speaker notes, delete/duplicate objects**, find/replace, raw batchUpdate
+- **Google Forms** — create a form with questions in one call (text, choice, dropdown, scale, rating, date/time, grids, sections, quizzes), add/move/delete items, publish or close, read responses keyed by question title, raw batchUpdate
 - **Paging** — list and search tools return `nextPageToken` and accept `page_token`, so results past the first page are reachable
 - **Resilience** — every API call retries with exponential backoff on 429/5xx, and cross-account searches run concurrently rather than one account at a time
-- **Safety hints** — every tool is annotated read-only / additive / destructive, so clients can auto-approve reads and prompt only on the 23 tools that delete or overwrite
+- **Safety hints** — every tool is annotated read-only / additive / destructive, so clients can auto-approve reads and prompt only on the 25 tools that delete or overwrite
 
 ## Requirements
 
 - macOS (tested on macOS 14+)
 - Python 3.11+
-- A Google Cloud project with **Gmail, Calendar, Drive, People, Docs, Sheets, and Slides APIs** enabled (free)
+- A Google Cloud project with **Gmail, Calendar, Drive, People, Docs, Sheets, Slides, and Forms APIs** enabled (free)
 - Claude Desktop or Claude Code
 
 ## Installation
@@ -67,7 +68,7 @@ Edit `config.json`:
 ### 4. Get Google OAuth credentials
 
 1. Go to [Google Cloud Console](https://console.cloud.google.com/)
-2. Create a project and enable: **Gmail API, Calendar API, Drive API, People API, Docs API, Sheets API, Slides API**
+2. Create a project and enable: **Gmail API, Calendar API, Drive API, People API, Docs API, Sheets API, Slides API, Google Forms API**
 3. Go to **APIs & Services > Credentials > + Create Credentials > OAuth 2.0 Client ID**
 4. Choose **Desktop app** as the application type
 5. Download the JSON file and save it as `credentials/client_secret.json`
@@ -101,9 +102,9 @@ python setup_auth.py
 
 ### 7. Restart Claude
 
-All 110 tools will appear automatically.
+All 119 tools will appear automatically.
 
-## Available Tools (110)
+## Available Tools (119)
 
 ### Gmail (29 tools)
 
@@ -249,6 +250,22 @@ All 110 tools will appear automatically.
 | `slides_duplicate_object` | Duplicate a shape, image, or slide |
 | `slides_batch_update` | Raw Slides API batchUpdate passthrough |
 
+### Google Forms (9 tools)
+
+Forms uses the existing `drive` scope, so no re-auth is needed. The **Google Forms API** must be enabled in the Cloud project.
+
+| Tool | Description |
+|------|-------------|
+| `forms_create` | Create a form with description, questions, quiz mode and folder in one call; published by default |
+| `forms_get` | Read a form's info, links, publish state and items (with indexes and IDs) |
+| `forms_add_questions` | Add questions, text blocks or section breaks at the end or at an index |
+| `forms_update_info` | Change title/description, toggle quiz mode |
+| `forms_delete_item` | Delete an item by index |
+| `forms_move_item` | Move an item to a new index |
+| `forms_set_publish_settings` | Publish/unpublish, open/close for responses |
+| `forms_list_responses` | Responses with answers keyed by question title |
+| `forms_batch_update` | Raw Forms API batchUpdate passthrough |
+
 ## Usage Examples
 
 **Email:** *"Send that from my byalai alias"* · *"Search for invoices across all my accounts"* · *"Send a draft I wrote earlier"* · *"Download the attachment from that email"*
@@ -264,6 +281,8 @@ All 110 tools will appear automatically.
 **Sheets:** *"Read the sales data as CSV"* · *"Append these rows to the tracker"* · *"Create a new spreadsheet with 'Revenue' and 'Expenses' tabs"*
 
 **Slides:** *"Read all the text from the investor deck"* · *"Add a new blank slide"* · *"Replace '[Company]' with 'ALAi' in all slides"*
+
+**Forms:** *"Make an RSVP form with name, dietary needs and a 1-5 excitement scale"* · *"Close the survey to new responses"* · *"Summarize the responses so far"*
 
 ## Remote mode (claude.ai connector)
 
@@ -288,7 +307,7 @@ All 110 tools will appear automatically.
 
 ```
 google-workspace-mcp/
-├── server.py           # MCP server — 110 tools (stdio; --http for remote mode)
+├── server.py           # MCP server — 119 tools (stdio; --http for remote mode)
 ├── remote.py           # Remote mode: Streamable HTTP + OAuth (Google sign-in)
 ├── deploy/             # launchd installer for remote mode
 ├── auth.py             # OAuth2 token manager (per account)
@@ -299,6 +318,7 @@ google-workspace-mcp/
 ├── gdocs.py            # Google Docs API wrapper
 ├── gsheets.py          # Google Sheets API wrapper
 ├── gslides.py          # Google Slides API wrapper
+├── gforms.py           # Google Forms API wrapper
 ├── gapi.py             # Shared retry policy + HTTP error formatting
 ├── config.py           # Configuration loader
 ├── REMOTE.md           # Remote-mode setup and operations

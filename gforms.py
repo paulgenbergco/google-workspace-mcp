@@ -308,9 +308,9 @@ class FormsService:
         The API's create call only accepts a title; everything else has to go
         through batchUpdate afterwards.
         """
-        info: Dict[str, Any] = {"title": title}
-        if document_title:
-            info["documentTitle"] = document_title
+        # Without documentTitle the Drive file is named "Untitled form" even
+        # though responders see the title, so default it to the title.
+        info: Dict[str, Any] = {"title": title, "documentTitle": document_title or title}
         form = self.service.forms().create(body={"info": info}).execute(num_retries=RETRIES)
         form_id = form["formId"]
 

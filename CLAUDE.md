@@ -82,7 +82,7 @@ DCR redirect URIs are pinned to claude.ai's callback plus loopback (`DEFAULT_ALL
 
 ## Account model
 
-`config.json` (gitignored) maps a short account key to an email and description. The key, not the email, is what tools take as `account`. Keys in use: `genberg`, `alai`, `lvlon`, `cloe` on Earendil (Paul's laptop), plus `banks` on Clawdette (the Mac mini, checkout at `~/Dev/google-workspace-mcp`). The two are on one tailnet; the machine map and cross-machine memory setup live in `paulgenbergco/cloe-memory-system`. On Clawdette, the cloe and banks agents share one checkout and the same accounts, with different purposes. Remote mode runs from that same checkout. Each machine's `config.json` carries only the accounts it uses, so a key absent from one machine is not retired. `credentials/` is gitignored in full, including `credentials/tokens_bak/` (manual backups kept before re-auth).
+`config.json` (gitignored) maps a short account key to an email and description. The key, not the email, is what tools take as `account`. Keys in use: `genberg`, `alai`, `lvlon`, `cloe` on both Earendil (Paul's laptop) and Clawdette (the Mac mini, checkout at `~/Dev/google-workspace-mcp`), plus `mazen` on Clawdette. `banks` was retired on 2026-12-16; don't re-add it. The two machines are on one tailnet; the machine map and cross-machine memory setup live in `paulgenbergco/cloe-memory-system`. On Clawdette the cloe agent and remote mode run from that one checkout. Each machine's `config.json` carries only the accounts it uses, so a key absent from one machine is not retired. `credentials/` is gitignored in full, including `credentials/tokens_bak/` (manual backups kept before re-auth).
 
 ## Gotchas
 

@@ -1,7 +1,7 @@
 """
 Google Workspace Multi-Account MCP Server
 ------------------------------------------
-Exposes Gmail, Google Calendar, and Google Drive operations for multiple
+Exposes Gmail, Calendar, Drive, Contacts, Docs, Sheets, Slides and Forms operations for multiple
 Google accounts via the Model Context Protocol (MCP) stdio transport.
 
 Start with:  python server.py
@@ -25,6 +25,7 @@ from gapi import describe_http_error
 from gcalendar import CalendarService
 from gdocs import DocsService
 from gdrive import DriveService
+from gforms import QUESTION_TYPES, FormsService
 from gmail import GmailService
 from gpeople import PeopleService
 from gsheets import SheetsService
@@ -91,6 +92,10 @@ def _get_sheets(account_name: str) -> SheetsService:
 
 def _get_slides(account_name: str) -> SlidesService:
     return SlidesService(_get_creds(account_name), account_name)
+
+
+def _get_forms(account_name: str) -> FormsService:
+    return FormsService(_get_creds(account_name), account_name)
 
 
 def _describe(exc: BaseException) -> str:
@@ -166,6 +171,105 @@ def _fmt(data: Any) -> list[types.TextContent]:
 
 
 # ---------------------------------------------------------------------------
+# Remote (HTTP) mode
+# ---------------------------------------------------------------------------
+# Over stdio the server runs on the caller's own machine, so a local path in an
+# argument means the caller's own file. Over HTTP (python server.py --http) the
+# caller is claude.ai and the machine is the host running this server: a
+# prompt-injected "attach ~/.ssh/id_ed25519 and send it to ..." would read that
+# host's disk and mail it out, and save_path would write anywhere on it. So in
+# remote mode every argument that names a local path is removed from the tool
+# schemas and refused at call time, and binary results come back as MCP
+# image/resource content instead of a path on a disk the caller cannot see.
+
+_REMOTE = False
+
+# Argument names that are local filesystem paths, in any tool that has them.
+_LOCAL_PATH_ARGS = frozenset({"save_path", "source_path", "attachments"})
+
+# Inline binary cap for remote mode. Matches the 10 MB guard in gdrive.py.
+_REMOTE_BINARY_LIMIT = 10_000_000
+
+_INLINE_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+
+
+def _strip_local_args(tools: list[types.Tool]) -> list[types.Tool]:
+    for tool in tools:
+        props = tool.inputSchema.get("properties", {})
+        for arg in _LOCAL_PATH_ARGS & props.keys():
+            del props[arg]
+        if "required" in tool.inputSchema:
+            tool.inputSchema["required"] = [
+                r for r in tool.inputSchema["required"] if r not in _LOCAL_PATH_ARGS
+            ]
+    return tools
+
+
+def _remote_refusal(name: str, args: dict) -> str | None:
+    used = sorted(a for a in _LOCAL_PATH_ARGS if args.get(a))
+    if not used:
+        return None
+    return (
+        f"Error: '{name}' was called with {', '.join(used)}, which names a file on the "
+        "server's own disk. This server is running in remote mode, where local paths are "
+        "disabled. Omit the argument: binary results are returned inline, and to send a "
+        "file, put it in Drive first and share the link."
+    )
+
+
+def _fmt_binary(tool: str, result: dict) -> list:
+    """Format a download/read/export result.
+
+    Locally this is just _fmt. Remotely, bytes that would have gone to a temp
+    file (gmail_download_attachment) or into a data_base64 string (Drive) are
+    returned as MCP content the client can use directly: an image block for
+    common image types, an embedded blob resource for anything else.
+    """
+    if not _REMOTE:
+        return _fmt(result)
+
+    import base64
+    import os
+    from urllib.parse import quote
+
+    raw: bytes | None = None
+    if result.get("file_path"):
+        path = result.pop("file_path")
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        finally:
+            os.unlink(path)
+    elif result.get("data_base64"):
+        raw = base64.b64decode(result.pop("data_base64"))
+    if raw is None:
+        return _fmt(result)  # text content, already inline
+
+    mime = result.get("contentMimeType") or result.get("mimeType") or "application/octet-stream"
+    filename = result.get("filename") or result.get("name") or result.get("file_id") or "file"
+    if len(raw) > _REMOTE_BINARY_LIMIT:
+        result["content"] = (
+            f"[{filename} ({mime}, {len(raw)} bytes) is over the "
+            f"{_REMOTE_BINARY_LIMIT // 1_000_000} MB remote inline limit. "
+            "Use its Drive link instead.]"
+        )
+        return _fmt(result)
+
+    b64 = base64.b64encode(raw).decode()
+    result["content"] = f"[{filename} ({mime}, {len(raw)} bytes) attached below.]"
+    if mime in _INLINE_IMAGE_TYPES:
+        block: Any = types.ImageContent(type="image", data=b64, mimeType=mime)
+    else:
+        block = types.EmbeddedResource(
+            type="resource",
+            resource=types.BlobResourceContents(
+                uri=f"gworkspace:///{tool}/{quote(str(filename))}", mimeType=mime, blob=b64,
+            ),
+        )
+    return [*_fmt(result), block]
+
+
+# ---------------------------------------------------------------------------
 # MCP Server
 # ---------------------------------------------------------------------------
 
@@ -196,6 +300,7 @@ _READ_ONLY_TOOLS = frozenset({
     "docs_get",
     "sheets_get_metadata", "sheets_get_range", "sheets_get_data", "sheets_batch_get",
     "slides_get_text", "slides_get_metadata",
+    "forms_get", "forms_list_responses",
 })
 
 # Writes that can delete or overwrite existing content. Renames, moves and
@@ -213,7 +318,42 @@ _DESTRUCTIVE_TOOLS = frozenset({
     "sheets_merge_cells", "sheets_batch_update",
     "slides_replace_text", "slides_delete_object", "slides_set_speaker_notes",
     "slides_batch_update",
+    "forms_delete_item", "forms_batch_update",
 })
+
+
+# Shared item schema for forms_create / forms_add_questions. Kept flat so a
+# caller never has to hand-write Forms API Item JSON.
+_FORM_QUESTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "type": {"type": "string", "enum": QUESTION_TYPES, "description": (
+            "short_text, paragraph, multiple_choice, checkboxes, dropdown, scale, rating, date, "
+            "time, grid, checkbox_grid; or 'text' (a title/description block) and 'page_break' "
+            "(starts a new section)"
+        )},
+        "title": {"type": "string", "description": "Question text (or section/text block title)"},
+        "description": {"type": "string", "description": "Help text shown under the title"},
+        "required": {"type": "boolean", "description": "Answer required (default false)"},
+        "options": {"type": "array", "items": {"type": "string"}, "description": "Choices for multiple_choice, checkboxes, dropdown"},
+        "other_option": {"type": "boolean", "description": "Add an 'Other' free-text choice (multiple_choice, checkboxes)"},
+        "shuffle": {"type": "boolean", "description": "Shuffle choice order (or grid row order)"},
+        "rows": {"type": "array", "items": {"type": "string"}, "description": "Row labels for grid / checkbox_grid"},
+        "columns": {"type": "array", "items": {"type": "string"}, "description": "Column labels for grid / checkbox_grid"},
+        "low": {"type": "integer", "description": "scale: lowest value, 0 or 1 (default 1)"},
+        "high": {"type": "integer", "description": "scale: highest value, 2-10 (default 5)"},
+        "low_label": {"type": "string", "description": "scale: label for the low end"},
+        "high_label": {"type": "string", "description": "scale: label for the high end"},
+        "levels": {"type": "integer", "description": "rating: number of icons, 3-10 (default 5)"},
+        "icon": {"type": "string", "enum": ["star", "heart", "thumb_up"], "description": "rating: icon (default star)"},
+        "include_time": {"type": "boolean", "description": "date: also ask for a time"},
+        "include_year": {"type": "boolean", "description": "date: ask for the year (default true)"},
+        "duration": {"type": "boolean", "description": "time: ask for an elapsed duration instead of a time of day"},
+        "points": {"type": "integer", "description": "Quiz only: points for this question"},
+        "correct_answers": {"type": "array", "items": {"type": "string"}, "description": "Quiz only: correct answer values"},
+    },
+    "required": ["type", "title"],
+}
 
 
 def _annotate(tools: list[types.Tool]) -> list[types.Tool]:
@@ -233,7 +373,7 @@ def _annotate(tools: list[types.Tool]) -> list[types.Tool]:
             destructiveHint=False if read_only else tool.name in _DESTRUCTIVE_TOOLS,
             openWorldHint=True,
         )
-    return tools
+    return _strip_local_args(tools) if _REMOTE else tools
 
 
 @server.list_tools()
@@ -2056,12 +2196,163 @@ async def list_tools() -> list[types.Tool]:
                 "required": ["account", "presentation_id", "requests"],
             },
         ),
+        # ---- Forms ---------------------------------------------------------
+        types.Tool(
+            name="forms_create",
+            description=(
+                "Create a Google Form, optionally with a description, questions, quiz mode and a "
+                "destination Drive folder, in one call. Returns the formId, the responder link "
+                "(responderUri), the edit link and the created items with their IDs. "
+                "Published and accepting responses by default."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "Account name"},
+                    "title": {"type": "string", "description": "Form title shown to responders"},
+                    "description": {"type": "string", "description": "Form description shown under the title"},
+                    "document_title": {"type": "string", "description": "File name in Drive (defaults to the title)"},
+                    "questions": {"type": "array", "items": _FORM_QUESTION_SCHEMA, "description": "Items to add, in order"},
+                    "is_quiz": {"type": "boolean", "description": "Make it a quiz so questions can carry points and correct answers"},
+                    "publish": {"type": "boolean", "description": "Publish and accept responses (default true). False leaves it as an unpublished draft."},
+                    "folder_id": {"type": "string", "description": "Drive folder to put the form in"},
+                },
+                "required": ["account", "title"],
+            },
+        ),
+        types.Tool(
+            name="forms_get",
+            description=(
+                "Read a Google Form: title, description, links, publish state, and every item "
+                "with its index, itemId, questionId, type and options. Use the indexes with "
+                "forms_add_questions / forms_delete_item / forms_move_item."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "Account name"},
+                    "form_id": {"type": "string", "description": "Form ID (from the form URL or forms_create)"},
+                    "raw": {"type": "boolean", "description": "Return the full Forms API JSON instead of the summary"},
+                },
+                "required": ["account", "form_id"],
+            },
+        ),
+        types.Tool(
+            name="forms_add_questions",
+            description="Add questions, text blocks or section breaks to an existing Google Form, at the end or at a given index.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "Account name"},
+                    "form_id": {"type": "string", "description": "Form ID"},
+                    "questions": {"type": "array", "items": _FORM_QUESTION_SCHEMA, "description": "Items to add, in order"},
+                    "index": {"type": "integer", "description": "Position to insert at (0 = top). Default: end of form."},
+                },
+                "required": ["account", "form_id", "questions"],
+            },
+        ),
+        types.Tool(
+            name="forms_update_info",
+            description="Change a Google Form's title or description, or turn quiz mode on/off.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "Account name"},
+                    "form_id": {"type": "string", "description": "Form ID"},
+                    "title": {"type": "string", "description": "New title"},
+                    "description": {"type": "string", "description": "New description"},
+                    "is_quiz": {"type": "boolean", "description": "Quiz mode on/off"},
+                },
+                "required": ["account", "form_id"],
+            },
+        ),
+        types.Tool(
+            name="forms_delete_item",
+            description="Delete one item (question, text block or section break) from a Google Form by its index. Get indexes from forms_get.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "Account name"},
+                    "form_id": {"type": "string", "description": "Form ID"},
+                    "index": {"type": "integer", "description": "Index of the item to delete"},
+                },
+                "required": ["account", "form_id", "index"],
+            },
+        ),
+        types.Tool(
+            name="forms_move_item",
+            description="Move an item in a Google Form from one index to another.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "Account name"},
+                    "form_id": {"type": "string", "description": "Form ID"},
+                    "from_index": {"type": "integer", "description": "Current index of the item"},
+                    "to_index": {"type": "integer", "description": "Index to move it to"},
+                },
+                "required": ["account", "form_id", "from_index", "to_index"],
+            },
+        ),
+        types.Tool(
+            name="forms_set_publish_settings",
+            description=(
+                "Publish or unpublish a Google Form, and open or close it for responses. "
+                "A form cannot accept responses while unpublished."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "Account name"},
+                    "form_id": {"type": "string", "description": "Form ID"},
+                    "published": {"type": "boolean", "description": "Whether the form is published"},
+                    "accepting_responses": {"type": "boolean", "description": "Whether it accepts responses (defaults to the value of published)"},
+                },
+                "required": ["account", "form_id", "published"],
+            },
+        ),
+        types.Tool(
+            name="forms_list_responses",
+            description=(
+                "List responses to a Google Form, with answers keyed by question title. "
+                "Grid rows appear as 'Question [Row]'."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "Account name"},
+                    "form_id": {"type": "string", "description": "Form ID"},
+                    "max_results": {"type": "integer", "description": "Responses per page (default 100, max 5000)"},
+                    "page_token": {"type": "string", "description": "nextPageToken from a previous call"},
+                    "since": {"type": "string", "description": "Only responses submitted at or after this RFC3339 time, e.g. 2026-12-01T00:00:00Z"},
+                },
+                "required": ["account", "form_id"],
+            },
+        ),
+        types.Tool(
+            name="forms_batch_update",
+            description=(
+                "Advanced: run a raw Google Forms API batchUpdate. `requests` is a list of Forms API "
+                "Request objects (createItem, updateItem, deleteItem, moveItem, updateFormInfo, updateSettings). "
+                "Prefer the typed forms_* tools."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "Account name"},
+                    "form_id": {"type": "string", "description": "Form ID"},
+                    "requests": {"type": "array", "items": {"type": "object"}, "description": "List of Forms API Request objects"},
+                },
+                "required": ["account", "form_id", "requests"],
+            },
+        ),
     ])
 
 
 @server.call_tool()
-async def call_tool(name: str, arguments: dict | None) -> list[types.TextContent]:
+async def call_tool(name: str, arguments: dict | None) -> list:
     args = arguments or {}
+    if _REMOTE and (refusal := _remote_refusal(name, args)):
+        return _fmt(refusal)
 
     try:
         # ---- list_accounts ------------------------------------------------
@@ -2321,7 +2612,7 @@ async def call_tool(name: str, arguments: dict | None) -> list[types.TextContent
         # ---- gmail_download_attachment ------------------------------------
         elif name == "gmail_download_attachment":
             svc = _get_service(args["account"])
-            return _fmt(svc.download_attachment(
+            return _fmt_binary(name, svc.download_attachment(
                 args["message_id"], args["attachment_id"], save_path=args.get("save_path")
             ))
 
@@ -2513,7 +2804,7 @@ async def call_tool(name: str, arguments: dict | None) -> list[types.TextContent
         # ---- drive_read_content -------------------------------------------
         elif name == "drive_read_content":
             svc = _get_drive(args["account"])
-            return _fmt(svc.read_content(
+            return _fmt_binary(name, svc.read_content(
                 args["file_id"],
                 save_path=args.get("save_path"),
                 export_mime=args.get("export_mime"),
@@ -2604,7 +2895,7 @@ async def call_tool(name: str, arguments: dict | None) -> list[types.TextContent
         # ---- drive_export -------------------------------------------------
         elif name == "drive_export":
             svc = _get_drive(args["account"])
-            return _fmt(svc.export_file(
+            return _fmt_binary(name, svc.export_file(
                 file_id=args["file_id"],
                 mime_type=args["mime_type"],
                 save_path=args.get("save_path"),
@@ -3081,6 +3372,82 @@ async def call_tool(name: str, arguments: dict | None) -> list[types.TextContent
                 requests=args["requests"],
             ))
 
+        # ---- forms_create -------------------------------------------------
+        elif name == "forms_create":
+            svc = _get_forms(args["account"])
+            return _fmt(svc.create(
+                title=args["title"],
+                description=args.get("description"),
+                document_title=args.get("document_title"),
+                questions=args.get("questions"),
+                is_quiz=bool(args.get("is_quiz", False)),
+                publish=bool(args.get("publish", True)),
+                folder_id=args.get("folder_id"),
+            ))
+
+        # ---- forms_get ----------------------------------------------------
+        elif name == "forms_get":
+            svc = _get_forms(args["account"])
+            return _fmt(svc.get(args["form_id"], raw=bool(args.get("raw", False))))
+
+        # ---- forms_add_questions ------------------------------------------
+        elif name == "forms_add_questions":
+            svc = _get_forms(args["account"])
+            return _fmt(svc.add_questions(
+                form_id=args["form_id"],
+                questions=args["questions"],
+                index=int(args["index"]) if args.get("index") is not None else None,
+            ))
+
+        # ---- forms_update_info --------------------------------------------
+        elif name == "forms_update_info":
+            svc = _get_forms(args["account"])
+            return _fmt(svc.update_info(
+                form_id=args["form_id"],
+                title=args.get("title"),
+                description=args.get("description"),
+                is_quiz=args.get("is_quiz"),
+            ))
+
+        # ---- forms_delete_item --------------------------------------------
+        elif name == "forms_delete_item":
+            svc = _get_forms(args["account"])
+            return _fmt(svc.delete_item(args["form_id"], int(args["index"])))
+
+        # ---- forms_move_item ----------------------------------------------
+        elif name == "forms_move_item":
+            svc = _get_forms(args["account"])
+            return _fmt(svc.move_item(
+                args["form_id"], int(args["from_index"]), int(args["to_index"])
+            ))
+
+        # ---- forms_set_publish_settings -----------------------------------
+        elif name == "forms_set_publish_settings":
+            svc = _get_forms(args["account"])
+            return _fmt(svc.set_publish_settings(
+                form_id=args["form_id"],
+                published=bool(args["published"]),
+                accepting_responses=args.get("accepting_responses"),
+            ))
+
+        # ---- forms_list_responses -----------------------------------------
+        elif name == "forms_list_responses":
+            svc = _get_forms(args["account"])
+            return _fmt(svc.list_responses(
+                form_id=args["form_id"],
+                max_results=int(args["max_results"]) if args.get("max_results") is not None else 100,
+                page_token=args.get("page_token"),
+                since=args.get("since"),
+            ))
+
+        # ---- forms_batch_update -------------------------------------------
+        elif name == "forms_batch_update":
+            svc = _get_forms(args["account"])
+            return _fmt(svc.batch_update(
+                form_id=args["form_id"],
+                requests=args["requests"],
+            ))
+
         else:
             return _fmt(f"Unknown tool: {name}")
 
@@ -3105,4 +3472,12 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if "--http" in sys.argv[1:]:
+        # Remote mode: Streamable HTTP behind OAuth, for claude.ai connectors.
+        # See remote.py and REMOTE.md.
+        import remote
+
+        _REMOTE = True
+        remote.serve(server, _config, _credentials_dir)
+    else:
+        asyncio.run(main())
